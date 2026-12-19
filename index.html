@@ -372,10 +372,11 @@ window.__bootWatchdog=setTimeout(function(){
   <h3>動画</h3>
   <div class="row"><label for="selVideoSize">動画サイズ</label>
     <select id="selVideoSize">
-      <option value="3840" selected>長辺3840まで（おすすめ）</option>
+      <option value="auto" selected>fps優先（自動・おすすめ）</option>
+      <option value="3840">長辺3840まで（サイズ優先）</option>
       <option value="full">フルサイズ（上限なし）</option>
     </select>
-    <span class="hint">写真は常にフルサイズのままです。動画は長辺3840まで（縦持ちなら2880×3840目安）に抑え、ビットレートにも上限（長辺3840まで：24Mbps／フルサイズ：32Mbps、ブラウザが対応する場合）をかけます。フィルター・デジタルズーム・比率・反転・スタンプ等を使っていない時は、加工用キャンバスを通さず素通しで録画します（端末がそのサイズを直接出せない場合はキャンバスで縮小します）。</span></div>
+    <span class="hint">写真は常にフルサイズのままです。「fps優先（自動）」は長辺3840から実際のフレームレートを計測し、目標（設定fpsの85%）に届かなければ長辺2880（縦持ち2160×2880目安）、それでも届かなければ長辺1920まで自動で下げて滑らかさを優先します。判定はカメラごとに、ページを開いている間保持されます。ビットレート上限は24Mbps（フルサイズは32Mbps、ブラウザが対応する場合）。フィルター・デジタルズーム・比率・反転・スタンプ等を使っていない時は素通しで録画し、使っている時や端末がそのサイズを直接出せない時はキャンバス経由で録画します。</span></div>
   <div class="row"><label>マイク</label>
     <button class="toggle" id="tglMic">OFF</button>
     <span class="hint">ONにすると音声も録音します（マイク許可が必要）。切り替え時はカメラを再起動します。</span></div>
@@ -467,8 +468,14 @@ var S = {
   gallery:[], viewerId:null, busy:false, simpleRetry:false,
   barcodeTimer:null, lastCode:"", histoTimer:null,
   recStarting:false, recW:0, recH:0, recRoute:"", lastRecInfo:"",
-  trackCapped:false, capFailed:false, capQueued:false, restoreQueued:false,
-  fullTrackSize:null, trackOp:null
+  trackCapped:false, directFailCaps:{}, restoreQueued:false,
+  fullTrackSize:null, trackOp:null,
+  effectiveVideoCap:3840, fpsDecision:null, probing:false,
+  prepareQueued:false, prepareAgain:false,
+  frameTotal:0, lastPresented:null, measuredFps:null,
+  fpsMeterGen:0, fpsMeterId:null, fpsFallbackTimer:null,
+  fpsWindowCount:0, fpsWindowAt:0,
+  recFrameStart:null, recPausedMs:0, recPauseAt:0
 };
 S.trackOp=Promise.resolve();
 
@@ -514,11 +521,18 @@ function processingActive(){
          S.aspect!=="full" || S.mirror || S.stamp || (!S.zoomNative && S.zoom>1.01);
 }
 /* 動画だけの上限。写真（カメラ映像）はフルサイズのまま。
-   既定は長辺3840まで（縦持ち3024×4032なら2880×3840）、
-   設定でフルサイズに戻せる。 */
-function videoCap(){
+   既定は「fps優先（自動）」：長辺3840から実測fpsを確認し、
+   足りなければ長辺2880→1920へ自動で下げる（ensureVideoFormat）。
+   「長辺3840まで」はサイズ優先、「フルサイズ」は上限なし。 */
+function videoSizeMode(){
   var el=$("selVideoSize");
-  return el&&el.value==="full" ? 0 : 3840;
+  return el?el.value:"auto";
+}
+function videoCap(){
+  var mode=videoSizeMode();
+  if(mode==="full") return 0;
+  if(mode==="auto") return S.effectiveVideoCap||3840;
+  return 3840;
 }
 function targetFps(){
   var v=parseInt($("selFps").value,10)||30;
@@ -617,6 +631,7 @@ function updateStatus(){
     var sec=Math.floor((Date.now()-S.recStart)/1000);
     setStatus('<span class="rec-dot"></span><b>録画中 '+pad(Math.floor(sec/60))+":"+pad(sec%60)+"</b>"+
       (S.recW?" ・ "+S.recW+"×"+S.recH:"")+
+      (S.measuredFps!=null?" ・ 実測"+S.measuredFps.toFixed(1)+"fps":"")+
       (S.recorder&&S.recorder.state==="paused"?"（一時停止中）":""));
     return;
   }
@@ -624,7 +639,9 @@ function updateStatus(){
   var st=S.track.getSettings ? S.track.getSettings() : {};
   var parts=[];
   if(st.width&&st.height) parts.push("<b>"+st.width+"×"+st.height+"</b>");
-  if(st.frameRate) parts.push(Math.round(st.frameRate)+"fps");
+  if(S.probing) parts.push("fps確認中…");
+  else if(S.mode==="video"&&S.measuredFps!=null) parts.push("実測"+S.measuredFps.toFixed(1)+"fps");
+  else if(st.frameRate) parts.push(Math.round(st.frameRate)+"fps");
   parts.push(st.facingMode==="user"?"前面":st.facingMode==="environment"?"背面":(S.facing==="user"?"前面":"背面"));
   if(S.zoomNative) parts.push("光学ズーム可");
   setStatus(parts.join(" ・ "));
@@ -663,6 +680,8 @@ function startCamera(){
     $("btnShutter").disabled=false;
     if(S.mirrorAuto) S.mirror = (S.facing==="user");
     syncToggle($("tglMirror"),S.mirror);
+    S.directFailCaps={};
+    startFpsMeter();
     setupTrackCapabilities();
     enumerateCameras();
     updateStatus(); applyPreviewStyle(); layoutFrame();
@@ -681,7 +700,9 @@ function startCamera(){
 function stopTracksOnly(){
   if(S.stream){ S.stream.getTracks().forEach(function(t){ try{t.stop();}catch(e){} }); }
   S.stream=null; S.track=null;
-  S.trackCapped=false; S.capFailed=false; S.fullTrackSize=null;
+  S.trackCapped=false; S.directFailCaps={}; S.fullTrackSize=null;
+  S.probing=false;
+  stopFpsMeter();
 }
 function stopCamera(){
   hideBlackout();
@@ -832,50 +853,242 @@ function restoreFullTrack(){
     return ok;
   }).catch(function(){ return false; });
 }
+/* ---------- 実測フレームレート ----------
+   track settings の frameRate は名目値で、Safariでは3024×4032や
+   2880×3840のような11〜12MPフォーマットだと表示30fpsでも実際に
+   渡ってくるフレームが約17.5fpsで頭打ちになることがある。
+   requestVideoFrameCallback（無ければ再生品質カウンタ）で
+   実際に提示されたフレーム数を数え、実測fpsとして扱う。 */
+function delayMs(ms){ return new Promise(function(r){ setTimeout(r,ms); }); }
+function playbackFrameCount(){
+  try{
+    if(video.getVideoPlaybackQuality){
+      var q=video.getVideoPlaybackQuality();
+      if(q&&typeof q.totalVideoFrames==="number") return q.totalVideoFrames;
+    }
+  }catch(e){}
+  return null;
+}
+function noteFrames(delta,now){
+  if(!(delta>0)) return;
+  S.frameTotal+=delta;
+  if(!S.fpsWindowAt){ S.fpsWindowAt=now; S.fpsWindowCount=0; }
+  S.fpsWindowCount+=delta;
+  var dt=now-S.fpsWindowAt;
+  if(dt>=1000){
+    var fps=S.fpsWindowCount*1000/dt;
+    var changed=S.measuredFps==null||Math.abs(fps-S.measuredFps)>=0.3;
+    S.measuredFps=fps;
+    S.fpsWindowAt=now; S.fpsWindowCount=0;
+    if(changed&&S.mode==="video"&&!S.probing) updateStatus();
+  }
+}
+function startFpsMeter(){
+  stopFpsMeter();
+  var gen=++S.fpsMeterGen;
+  if(video.requestVideoFrameCallback){
+    var cb=function(now,meta){
+      if(gen!==S.fpsMeterGen) return;
+      var delta=1;
+      if(meta&&typeof meta.presentedFrames==="number"){
+        if(S.lastPresented!=null&&meta.presentedFrames>=S.lastPresented)
+          delta=meta.presentedFrames-S.lastPresented;
+        S.lastPresented=meta.presentedFrames;
+      }
+      noteFrames(delta,now||performance.now());
+      if(gen===S.fpsMeterGen&&S.track){
+        try{ S.fpsMeterId=video.requestVideoFrameCallback(cb); }catch(e){}
+      }
+    };
+    try{ S.fpsMeterId=video.requestVideoFrameCallback(cb); return; }catch(e){}
+  }
+  var last=playbackFrameCount();
+  if(last!=null){
+    S.fpsFallbackTimer=setInterval(function(){
+      if(gen!==S.fpsMeterGen) return;
+      var cur=playbackFrameCount();
+      if(cur!=null&&last!=null&&cur>=last) noteFrames(cur-last,performance.now());
+      last=cur;
+    },250);
+  }
+}
+function stopFpsMeter(){
+  S.fpsMeterGen++;
+  if(S.fpsMeterId!=null&&video.cancelVideoFrameCallback){
+    try{ video.cancelVideoFrameCallback(S.fpsMeterId); }catch(e){}
+  }
+  S.fpsMeterId=null;
+  if(S.fpsFallbackTimer){ clearInterval(S.fpsFallbackTimer); S.fpsFallbackTimer=null; }
+  S.measuredFps=null; S.lastPresented=null; S.fpsWindowAt=0; S.fpsWindowCount=0;
+}
+/* フォーマット切替直後の不安定な区間を捨ててから約0.9秒数える。
+   計測できない環境・状態では null（判定せず現状維持）。 */
+function measureFps(trackRef){
+  if(!S.track||S.track!==trackRef||document.hidden||video.paused||video.readyState<2)
+    return Promise.resolve(null);
+  return delayMs(250).then(function(){
+    if(!S.track||S.track!==trackRef||document.hidden||video.paused) return null;
+    var startCount=S.frameTotal, startAt=performance.now();
+    var startQuality=playbackFrameCount();
+    var useQuality=startQuality!=null&&!video.requestVideoFrameCallback;
+    if(video.requestVideoFrameCallback||useQuality){
+      return delayMs(900).then(function(){
+        var delta=useQuality?((playbackFrameCount()||0)-startQuality):(S.frameTotal-startCount);
+        var dt=performance.now()-startAt;
+        if(!(delta>0)||dt<=0) return null;
+        return delta*1000/dt;
+      });
+    }
+    return new Promise(function(resolve){
+      var last=video.currentTime,count=0,t0=performance.now();
+      var tick=function(){
+        if(!S.track||S.track!==trackRef){ resolve(null); return; }
+        if(video.currentTime!==last){ last=video.currentTime; count++; }
+        var dt=performance.now()-t0;
+        if(dt>=900) resolve(count>0?count*1000/dt:null);
+        else requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+  });
+}
+function fpsDecisionKey(){
+  var label=(S.track&&S.track.label)||S.deviceId||S.facing;
+  return [label,S.facing,$("selRes").value,targetFps()].join("|");
+}
+
 function tryCapTrack(cap){
   var size=trackSize();
-  if(!size.w||Math.max(size.w,size.h)<=cap) return Promise.resolve(true);
-  if(S.capFailed||!S.track||!S.track.applyConstraints) return Promise.resolve(false);
+  if(!size.w) return Promise.resolve(false);
+  if(Math.max(size.w,size.h)<=cap) return Promise.resolve(true);
+  if(S.directFailCaps[cap]||!S.track||!S.track.applyConstraints) return Promise.resolve(false);
   var target=scaledSize(size.w,size.h,cap);
-  S.fullTrackSize=size;
-  var constraints={
+  if(!S.fullTrackSize||Math.max(size.w,size.h)>Math.max(S.fullTrackSize.w,S.fullTrackSize.h))
+    S.fullTrackSize=size;
+  var auto=videoSizeMode()==="auto";
+  var base={
     width:{ideal:target.w,max:target.w},
     height:{ideal:target.h,max:target.h},
-    aspectRatio:{ideal:target.w/target.h},
-    frameRate:{ideal:targetFps()}
+    aspectRatio:{ideal:target.w/target.h}
   };
-  return S.track.applyConstraints(constraints).then(function(){
+  /* fps優先では frameRate に下限も付けて、解像度よりfpsを満たす
+     フォーマットをブラウザに選ばせる。満たせず拒否されたら
+     下限なしで再試行し、実測で一段下げるか判定する。 */
+  var withFps=Object.assign({},base,{frameRate:auto
+    ?{ideal:targetFps(),min:Math.max(15,Math.round(targetFps()*0.8))}
+    :{ideal:targetFps()}});
+  var withoutMin=Object.assign({},base,{frameRate:{ideal:targetFps()}});
+  var trackRef=S.track;
+  var applied=trackRef.applyConstraints(withFps).then(function(){ return true; },function(){
+    if(!auto||S.track!==trackRef) return false;
+    return trackRef.applyConstraints(withoutMin).then(function(){ return true; },function(){ return false; });
+  });
+  return applied.then(function(ok){
+    if(!ok||S.track!==trackRef){ S.directFailCaps[cap]=true; return false; }
     return waitTrack(function(){
       var s=trackSize();
       return s.w&&Math.max(s.w,s.h)<=cap;
-    },900);
-  }).then(function(){
-    var s=trackSize();
-    var aspectOk=s.w&&Math.abs(s.w/s.h-target.w/target.h)<0.02;
-    var sizeOk=s.w&&Math.max(s.w,s.h)>=cap*0.98;
-    if(aspectOk&&sizeOk){
-      S.trackCapped=true; restoreTrackExtras(); updateStatus();
-      return true;
-    }
-    /* 直接出せない端末では毎回試さず、キャンバス縮小に固定する */
-    S.trackCapped=true; S.capFailed=true;
-    return restoreFullTrack().then(function(){ return false; });
-  }).catch(function(){
-    S.capFailed=true;
-    return false;
+    },900).then(function(){
+      if(S.track!==trackRef) return false;
+      var s=trackSize();
+      var aspectOk=s.w&&Math.abs(s.w/s.h-target.w/target.h)<0.02;
+      /* fps優先では上限より小さいネイティブフォーマット（例:
+         長辺3840要求で2160×2880が返る）も、fpsが出るなら受け入れる */
+      var minLong=cap*(auto?0.7:0.98);
+      var sizeOk=s.w&&Math.max(s.w,s.h)>=minLong&&Math.max(s.w,s.h)<=cap;
+      if(aspectOk&&sizeOk){
+        S.trackCapped=true; restoreTrackExtras(); updateStatus();
+        return true;
+      }
+      S.directFailCaps[cap]=true;
+      S.trackCapped=true;
+      return restoreFullTrack().then(function(){ return false; });
+    });
   });
+}
+
+/* 動画フォーマットの確定。録画経路（"direct"=素通し / "canvas"）を返す。
+   fps優先（自動）では長辺3840→2880→1920の順に、実測fpsが目標の
+   85%以上になる最初のサイズで確定し、カメラごとに判定を保持する。
+   加工ありでもトラック自体をそのサイズにする（キャンバス出力も同上限）。
+   写真へ戻る時は restoreFullTrack でフルサイズへ戻す。 */
+function ensureVideoFormat(){
+  var trackRef=S.track;
+  if(!trackRef) return Promise.resolve("direct");
+  var mode=videoSizeMode();
+  if(mode==="full"){
+    S.effectiveVideoCap=0;
+    return restoreFullTrack().then(waitVideoSync).then(function(){
+      return processingActive()?"canvas":"direct";
+    });
+  }
+  if(mode!=="auto"){
+    S.effectiveVideoCap=3840;
+    if(processingActive()){
+      return restoreFullTrack().then(waitVideoSync).then(function(){ return "canvas"; });
+    }
+    var s0=trackSize();
+    var cap3840=function(){
+      if(S.directFailCaps[3840]) return Promise.resolve("canvas");
+      return tryCapTrack(3840).then(function(ok){ return ok?"direct":"canvas"; });
+    };
+    /* fps優先で小さく切り替え済みなら、サイズ優先へ合わせ直す */
+    if(S.trackCapped&&s0.w&&Math.max(s0.w,s0.h)<3840*0.98)
+      return restoreFullTrack().then(waitVideoSync).then(cap3840);
+    if(s0.w&&Math.max(s0.w,s0.h)<=3840) return Promise.resolve("direct");
+    return cap3840();
+  }
+  var key=fpsDecisionKey();
+  var decision=(S.fpsDecision&&S.fpsDecision.key===key)?S.fpsDecision:null;
+  var ladder=[3840,2880,1920];
+  var step=function(cap){
+    if(!S.track||S.track!==trackRef||S.recording)
+      return Promise.resolve(processingActive()?"canvas":"direct");
+    if(S.mode!=="video"&&!S.recStarting)
+      return Promise.resolve(processingActive()?"canvas":"direct");
+    S.effectiveVideoCap=cap;
+    var size=trackSize();
+    /* 判定より小さいサイズに切り替え済みなら一度フルへ戻して合わせ直す */
+    var tooSmall=S.trackCapped&&size.w&&Math.max(size.w,size.h)<cap*0.7;
+    var prep=tooSmall?restoreFullTrack().then(waitVideoSync):Promise.resolve(true);
+    return prep.then(function(){
+      var s=trackSize();
+      if(!s.w||Math.max(s.w,s.h)<=cap) return true;
+      if(S.directFailCaps[cap]) return false;
+      return tryCapTrack(cap);
+    }).then(function(directOk){
+      var route=processingActive()?"canvas":(directOk?"direct":"canvas");
+      if(decision) return route;
+      S.probing=true; updateStatus();
+      return measureFps(trackRef).then(function(fps){
+        S.probing=false;
+        if(!S.track||S.track!==trackRef){ updateStatus(); return route; }
+        if(fps==null){ updateStatus(); return route; } /* 判定は次回に持ち越し */
+        S.measuredFps=fps;
+        var idx=ladder.indexOf(cap);
+        if(fps>=targetFps()*0.85||idx>=ladder.length-1){
+          S.fpsDecision={key:key,cap:cap,measured:fps};
+          S.effectiveVideoCap=cap;
+          updateStatus(); updateDiag();
+          if(cap<3840)
+            toast("fps優先で長辺"+cap+"まで下げました（実測約"+fps.toFixed(1)+"fps）");
+          return route;
+        }
+        return step(ladder[idx+1]);
+      },function(){ S.probing=false; updateStatus(); return route; });
+    });
+  };
+  return step(decision?decision.cap:3840);
 }
 function prepareVideoTrack(){
   if(!S.stream||S.recording||S.recStarting||S.mode!=="video") return;
-  var cap=videoCap();
-  if(!cap){ restoreTrackIfCapped(); return; }
-  if(processingActive()||S.capFailed||S.capQueued) return;
-  var s=trackSize();
-  if(!s.w||Math.max(s.w,s.h)<=cap) return;
-  S.capQueued=true;
-  queueTrackOp(function(){ return tryCapTrack(cap); }).then(function(){
-    S.capQueued=false;
-  },function(){ S.capQueued=false; });
+  if(S.prepareQueued){ S.prepareAgain=true; return; }
+  S.prepareQueued=true;
+  queueTrackOp(function(){ return ensureVideoFormat(); }).then(function(){
+    S.prepareQueued=false;
+    if(S.prepareAgain){ S.prepareAgain=false; prepareVideoTrack(); }
+    updateStatus();
+  },function(){ S.prepareQueued=false; S.prepareAgain=false; });
 }
 function restoreTrackIfCapped(){
   if(!S.trackCapped||S.restoreQueued) return;
@@ -933,8 +1146,8 @@ function doFlash(){
   f.className="flash go";
   requestAnimationFrame(function(){ requestAnimationFrame(function(){ f.className="flash fade"; }); });
 }
-function addToGallery(blob,type,name,w,h){
-  var item={id:Date.now()+Math.random(),blob:blob,type:type,name:name,w:w||0,h:h||0,url:URL.createObjectURL(blob)};
+function addToGallery(blob,type,name,w,h,info){
+  var item={id:Date.now()+Math.random(),blob:blob,type:type,name:name,w:w||0,h:h||0,info:info||"",url:URL.createObjectURL(blob)};
   S.gallery.unshift(item);
   renderGallery();
   return item;
@@ -1032,28 +1245,14 @@ function startRecording(){
   S.recStarting=true;
   setControlsDisabled(true);
   setStatus("録画準備中…");
-  var cap=videoCap(), processing=processingActive();
-  /* 加工なし：トラックを上限サイズへ切り替えて素通し録画を試みる。
-     加工あり／直接出せない端末：フルサイズ映像からキャンバスで
-     上限サイズへ縮小して録画する。フルサイズ設定時は上限なし。 */
-  var decide=function(){
-    if(processing){
-      return restoreFullTrack().then(waitVideoSync).then(function(){ return "canvas"; });
-    }
-    if(!cap){
-      return restoreFullTrack().then(waitVideoSync).then(function(){ return "direct"; });
-    }
-    var s=trackSize();
-    if(s.w&&Math.max(s.w,s.h)<=cap) return Promise.resolve("direct");
-    if(S.capFailed) return Promise.resolve("canvas");
-    return tryCapTrack(cap).then(function(ok){ return ok?"direct":"canvas"; });
-  };
-  queueTrackOp(decide).then(function(route){
+  /* fps優先の判定がまだなら、録画開始前にここで確定させる
+     （動画モードへ入った時点で先回り判定済みのことが多い） */
+  queueTrackOp(function(){ return ensureVideoFormat(); }).then(function(route){
     S.recStarting=false;
     if(!S.stream||S.mode!=="video"){
       setControlsDisabled(false); updateStatus(); return;
     }
-    beginRecording(route==="direct"?"direct":"canvas",cap);
+    beginRecording(route==="direct"?"direct":"canvas",videoCap());
   },function(){
     S.recStarting=false;
     setControlsDisabled(false);
@@ -1113,6 +1312,13 @@ function beginRecording(route,cap){
   S.lastRecInfo=recW+"×"+recH+"・"+S.recRoute+"・ビットレート上限"+Math.round(bitrate/1000000)+"Mbps";
   updateDiag();
   S.recChunks=[];
+  S.recFrameStart={count:S.frameTotal,quality:playbackFrameCount(),at:performance.now()};
+  S.recPausedMs=0; S.recPauseAt=0;
+  S.recorder.onpause=function(){ S.recPauseAt=performance.now(); updateStatus(); };
+  S.recorder.onresume=function(){
+    if(S.recPauseAt){ S.recPausedMs+=performance.now()-S.recPauseAt; S.recPauseAt=0; }
+    updateStatus();
+  };
   S.recorder.ondataavailable=function(e){ if(e.data&&e.data.size) S.recChunks.push(e.data); };
   S.recorder.onerror=function(){
     hideBlackout();
@@ -1125,13 +1331,30 @@ function beginRecording(route,cap){
     var type=S.recorder.mimeType||mime||"video/mp4";
     var ext=type.indexOf("webm")>=0?"webm":"mp4";
     var blob=new Blob(S.recChunks,{type:type});
-    if(blob.size) addToGallery(blob,"video",stampName("VID",ext),recW,recH);
+    var recFps=null;
+    if(S.recFrameStart){
+      var pausedMs=S.recPausedMs+(S.recPauseAt?performance.now()-S.recPauseAt:0);
+      var durSec=(performance.now()-S.recFrameStart.at-pausedMs)/1000;
+      var delta=null;
+      if(video.requestVideoFrameCallback) delta=S.frameTotal-S.recFrameStart.count;
+      else if(S.recFrameStart.quality!=null){
+        var qNow=playbackFrameCount();
+        if(qNow!=null) delta=qNow-S.recFrameStart.quality;
+      }
+      if(delta>0&&durSec>0.5) recFps=delta/durSec;
+      S.recFrameStart=null;
+    }
+    var info=S.recRoute+(recFps?"・実測約"+recFps.toFixed(1)+"fps":"")+
+      "・"+(blob.size/1048576).toFixed(1)+"MB";
+    S.lastRecInfo=recW+"×"+recH+"・"+info+"・ビットレート上限"+Math.round(bitrate/1000000)+"Mbps";
+    if(blob.size) addToGallery(blob,"video",stampName("VID",ext),recW,recH,info);
     S.recording=false; S.recorder=null;
     clearInterval(S.recTimer);
     $("btnShutter").classList.remove("recording");
     setControlsDisabled(false);
     updateStatus();
-    toast("録画を保存しました（"+recW+"×"+recH+"・ギャラリー）");
+    updateDiag();
+    toast("録画を保存しました（"+recW+"×"+recH+"・"+info+"・ギャラリー）");
   };
   S.recorder.start(500);
   S.recording=true; S.recStart=Date.now();
@@ -1141,7 +1364,9 @@ function beginRecording(route,cap){
   updateStatus();
   S.recTimer=setInterval(updateStatus,500);
   scheduleAutoBlackout();
-  toast("録画開始 "+recW+"×"+recH+"（"+S.recRoute+"・"+(S.mic?"音声あり":"音声なし")+"）"+
+  toast("録画開始 "+recW+"×"+recH+"（"+S.recRoute+
+    (S.measuredFps!=null?"・実測約"+S.measuredFps.toFixed(1)+"fps":"")+
+    "・"+(S.mic?"音声あり":"音声なし")+"）"+
     (cap&&Math.max(recW,recH)>cap?" ※このブラウザではサイズ上限を適用できませんでした":"")+
     (S.autoBlack?"。3秒後に画面が黒くなります（タップで復旧）":""));
 }
@@ -1338,7 +1563,7 @@ function findItem(id){ return S.gallery.filter(function(i){return i.id===id;})[0
 function openViewer(id){
   var item=findItem(id); if(!item) return;
   S.viewerId=id;
-  $("viewerName").textContent=item.name+(item.w?"（"+item.w+"×"+item.h+"）":"");
+  $("viewerName").textContent=item.name+(item.w?"（"+item.w+"×"+item.h+(item.info?"・"+item.info:"")+"）":(item.info?"（"+item.info+"）":""));
   var body=$("viewerBody"); body.innerHTML="";
   if(item.type==="photo"){
     var img=document.createElement("img"); img.src=item.url; img.alt=item.name; body.appendChild(img);
@@ -1456,8 +1681,14 @@ function updateDiagInner(camCount){
     ? '<span class="ok">「写真に保存」（共有シート）</span>'
     : '<span class="ng">共有不可</span>（写真は長押し保存、動画は'+(isTouchDevice()?"Safariで開いて保存":"「ファイルへ保存」")+'）')+"<br>";
   if(typeof camCount==="number") html+="検出カメラ数："+camCount+"<br>";
-  html+="動画サイズ設定："+(videoCap()?"長辺3840まで":"フルサイズ（上限なし）")+
+  var vsMode=videoSizeMode();
+  html+="動画サイズ設定："+(vsMode==="auto"?"fps優先（自動）":vsMode==="full"?"フルサイズ（上限なし）":"長辺3840まで（サイズ優先）")+
+    (videoCap()?"（現在の上限：長辺"+videoCap()+"）":"")+
     "（ビットレート上限"+(videoCap()?24:32)+"Mbps）<br>";
+  html+="実測フレームレート（プレビュー）："+(S.measuredFps!=null?S.measuredFps.toFixed(1)+" fps":"未計測")+"<br>";
+  if(S.fpsDecision&&(!S.track||S.fpsDecision.key===fpsDecisionKey()))
+    html+="fps優先の判定：長辺"+S.fpsDecision.cap+"まで"+
+      (S.fpsDecision.measured!=null?"（判定時 実測約"+S.fpsDecision.measured.toFixed(1)+"fps）":"")+"<br>";
   if(S.lastRecInfo) html+="前回／現在の録画："+escapeHtml(S.lastRecInfo)+"<br>";
   html+="<br><b>現在のカメラ</b><br>";
   if(S.track){
@@ -1557,6 +1788,10 @@ $("selDevice").addEventListener("change",function(){
 $("selRes").addEventListener("change",function(){ if(S.stream&&!S.recording&&!S.recStarting) startCamera(); });
 $("selFps").addEventListener("change",function(){ if(S.stream&&!S.recording&&!S.recStarting) startCamera(); });
 $("selVideoSize").addEventListener("change",function(){
+  if(this.value==="full") S.effectiveVideoCap=0;
+  else if(this.value==="3840") S.effectiveVideoCap=3840;
+  else S.effectiveVideoCap=(S.fpsDecision&&S.track&&S.fpsDecision.key===fpsDecisionKey())
+    ?S.fpsDecision.cap:3840;
   updateDiag();
   if(S.mode==="video") prepareVideoTrack();
   else restoreTrackIfCapped();
