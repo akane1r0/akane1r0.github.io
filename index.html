@@ -376,7 +376,7 @@ window.__bootWatchdog=setTimeout(function(){
       <option value="3840">長辺3840まで（サイズ優先）</option>
       <option value="full">フルサイズ（上限なし）</option>
     </select>
-    <span class="hint">写真は常にフルサイズのままです。「fps優先（自動）」は動画モードに入った時点で、最初から長辺1920級（縦持ち1440×1920目安）の解像度でカメラを取得し直します。取得できればフィルター等の加工がない限り素通しで録画でき、写真モードに戻るとフルサイズで取得し直すため、モード切替に一瞬間が空きます。縦持ちで横向きサイズ（1920×1440等、縦横が入れ替わった同じ比率）が返ってきた場合も、そのまま受け入れて素通し録画します。回転情報がファイルに付かない端末・ブラウザでは、保存した動画が横倒しになることがあります（録画後の表示にファイルのトラック寸法と回転情報を出します）。そのサイズで取得できない端末ではフルサイズ取得に戻り、キャンバス経由で長辺1920に縮小して録画します（取得できなかった理由は診断と録画後の表示に出ます）。出来上がったファイル自体のフレームレート（プレビューではなく録画結果）で判定し、目標（設定fpsの85%）に届かない場合も長辺1920のまま録画を続け、その旨を表示します。2秒未満の短い録画では判定しません。ビットレート上限は24Mbps（フルサイズは32Mbps、ブラウザが対応する場合）。フィルター・デジタルズーム・比率・反転・スタンプ等を使っている時はキャンバス経由で録画します。</span></div>
+    <span class="hint">写真は常にフルサイズのままです。「fps優先（自動）」は動画モードに入った時点で、最初から長辺2880級（縦持ち2160×2880目安）の解像度でカメラを取得し直します。取得できればフィルター等の加工がない限り素通しで録画でき、写真モードに戻るとフルサイズで取得し直すため、モード切替に一瞬間が空きます。縦持ちで横向きサイズ（2880×2160等、縦横が入れ替わった同じ比率）が返ってきた場合も、そのまま受け入れて素通し録画します。回転情報がファイルに付かない端末・ブラウザでは、保存した動画が横倒しになることがあります（録画後の表示にファイルのトラック寸法と回転情報を出します）。そのサイズで取得できない端末ではフルサイズ取得に戻り、キャンバス経由で長辺2880に縮小して録画します（取得できなかった理由は診断と録画後の表示に出ます）。出来上がったファイル自体のフレームレート（プレビューではなく録画結果）で判定し、目標（設定fpsの85%）に届かない場合は次回から長辺1920に下げて録画します（長辺1920でも届かない場合はそのまま録画を続け、その旨を表示します）。2秒未満の短い録画では判定しません。ビットレート上限は24Mbps（フルサイズは32Mbps、ブラウザが対応する場合）。フィルター・デジタルズーム・比率・反転・スタンプ等を使っている時はキャンバス経由で録画します。</span></div>
   <div class="row"><label>マイク</label>
     <button class="toggle on" id="tglMic">ON</button>
     <span class="hint">初期状態はONで、音声も録音します（マイク許可が必要）。切り替え時はカメラを再起動します。</span></div>
@@ -474,7 +474,7 @@ var S = {
   acquiredCap:0, starting:false, acquireGen:0, cameraWanted:false,
   acquireFail:{}, acquireFailReasons:{}, acquireLog:[], lastAcquireInfo:"",
   lastAcquireFailReason:"", lastVideoSizeMode:"auto",
-  effectiveVideoCap:1920, fpsDecision:null, directOkCap:0,
+  effectiveVideoCap:2880, fpsDecision:null, directOkCap:0,
   recAutoCap:0, recDecisionKey:"", recTargetFps:30,
   prepareQueued:false, prepareAgain:false, prepareAnnounce:false, prepareForce:false,
   frameTotal:0, lastPresented:null, measuredFps:null,
@@ -526,9 +526,10 @@ function processingActive(){
          S.aspect!=="full" || S.mirror || S.stamp || (!S.zoomNative && S.zoom>1.01);
 }
 /* 動画だけの上限。写真（カメラ映像）はフルサイズのまま。
-   既定は「fps優先（自動）」：最初から長辺1920で録画し、ファイル自体の
-   fpsで判定する（判定は録画終了時、ensureVideoFormatは決まった
-   上限を適用するだけ。長辺1920が下限で、それ以上は下げない）。
+   既定は「fps優先（自動）」：最初から長辺2880で素通し録画を試し、
+   ファイル自体のfpsで判定する（判定は録画終了時、ensureVideoFormatは
+   決まった上限を適用するだけ。目標fpsに届かなければ長辺1920へ下げ、
+   長辺1920が下限で、それ以上は下げない）。
    「長辺3840まで」はサイズ優先、「フルサイズ」は上限なし。 */
 function videoSizeMode(){
   var el=$("selVideoSize");
@@ -537,7 +538,7 @@ function videoSizeMode(){
 function videoCap(){
   var mode=videoSizeMode();
   if(mode==="full") return 0;
-  if(mode==="auto") return S.effectiveVideoCap||1920;
+  if(mode==="auto") return S.effectiveVideoCap||2880;
   return 3840;
 }
 function targetFps(){
@@ -2220,7 +2221,7 @@ $("selVideoSize").addEventListener("change",function(){
   if(this.value==="full") S.effectiveVideoCap=0;
   else if(this.value==="3840") S.effectiveVideoCap=3840;
   else S.effectiveVideoCap=(S.fpsDecision&&S.track&&S.fpsDecision.key===fpsDecisionKey())
-    ?S.fpsDecision.cap:1920;
+    ?S.fpsDecision.cap:2880;
   updateDiag();
   if(S.mode==="video") prepareVideoTrack(true,true);
   else restoreTrackIfCapped();
