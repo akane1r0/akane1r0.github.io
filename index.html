@@ -279,6 +279,35 @@ window.__bootWatchdog=setTimeout(function(){
   .app.overlay-on .zoom-badge{bottom:auto;top:104px}
   .app.overlay-on .histo{top:104px}
   .app.overlay-on .barcode-result{bottom:226px}
+
+  /* auto-hide (overlay mode only): after the idle time set in 設定,
+     everything except the shutter fades out so only the preview and
+     the shutter remain. Tapping the preview brings the controls back
+     (see armAutoHide/showUi). Hidden controls must not catch taps, so
+     pointer-events go off with the fade; visibility keeps them out of
+     the tab order once fully faded. The shutter is never hidden. */
+  .app.overlay-on .topbar,.app.overlay-on .quick,.app.overlay-on .modes,
+  .app.overlay-on .bottom .side-btn,
+  .app.overlay-on::before,.app.overlay-on::after{
+    transition:opacity .45s ease,visibility 0s;
+  }
+  .app.overlay-on.ui-hidden .topbar,.app.overlay-on.ui-hidden .quick,
+  .app.overlay-on.ui-hidden .modes,.app.overlay-on.ui-hidden .bottom .side-btn,
+  .app.overlay-on.ui-hidden::before,.app.overlay-on.ui-hidden::after{
+    opacity:0;visibility:hidden;
+    transition:opacity .45s ease,visibility 0s linear .45s;
+  }
+  .app.overlay-on.ui-hidden .topbar button,.app.overlay-on.ui-hidden .quick button,
+  .app.overlay-on.ui-hidden .quick .zoom-wrap,.app.overlay-on.ui-hidden .modes button,
+  .app.overlay-on.ui-hidden .bottom .side-btn{pointer-events:none}
+  @media (prefers-reduced-motion:reduce){
+    .app.overlay-on .topbar,.app.overlay-on .quick,.app.overlay-on .modes,
+    .app.overlay-on .bottom .side-btn,
+    .app.overlay-on::before,.app.overlay-on::after,
+    .app.overlay-on.ui-hidden .topbar,.app.overlay-on.ui-hidden .quick,
+    .app.overlay-on.ui-hidden .modes,.app.overlay-on.ui-hidden .bottom .side-btn,
+    .app.overlay-on.ui-hidden::before,.app.overlay-on.ui-hidden::after{transition:none}
+  }
 </style>
 </head>
 <body style="background:#000;color:#f5f5f7">
@@ -289,14 +318,14 @@ window.__bootWatchdog=setTimeout(function(){
   <button type="button" onclick="location.reload()">再読み込み</button>
   <button type="button" onclick="document.getElementById('bootError').style.display='none'">閉じる</button>
 </div>
-<div class="app">
+<div class="app overlay-on">
   <div class="topbar">
     <div class="status" id="status">カメラ停止中</div>
     <button class="icon-btn" id="btnTorch" title="トーチ（対応カメラのみ）">ライト</button>
     <button class="icon-btn" id="btnWake" title="画面消灯防止">消灯防止</button>
     <button class="icon-btn" id="btnFull" title="全画面">全画面</button>
     <button class="icon-btn" id="btnDiag">診断</button>
-    <button class="icon-btn" id="btnOverlay" title="ボタン類をプレビューの上に重ねる表示（iPhone風）と通常表示を切り替えます" aria-pressed="false">重ね</button>
+    <button class="icon-btn on" id="btnOverlay" title="ボタン類をプレビューの上に重ねる表示（iPhone風）と通常表示を切り替えます" aria-pressed="true">重ね</button>
     <button class="icon-btn" id="btnSettings">設定</button>
   </div>
 
@@ -359,9 +388,14 @@ window.__bootWatchdog=setTimeout(function(){
 
   <div class="row"><label>ボタン表示</label>
     <div class="seg" id="segLayout">
-      <button data-v="normal" class="on">通常</button><button data-v="overlay">重ね表示</button>
+      <button data-v="normal">通常</button><button data-v="overlay" class="on">重ね表示</button>
     </div>
-    <span class="hint">重ね表示はiPhoneのカメラのように、プレビューを画面いっぱいに広げてボタン類を半透明で上に重ねます。撮影・録画範囲は変わらず、プレビュー枠はその範囲全体が見える縦横比のままです（ボタンと重なる部分だけ隠れます）。上部の「重ね」ボタンでも切り替えられます。</span></div>
+    <span class="hint">重ね表示はiPhoneのカメラのように、プレビューを画面いっぱいに広げてボタン類を半透明で上に重ねます。撮影・録画範囲は変わらず、プレビュー枠はその範囲全体が見える縦横比のままです（ボタンと重なる部分だけ隠れます）。上部の「重ね」ボタンでも切り替えられます。初期状態は重ね表示です。</span></div>
+  <div class="row"><label>重ね表示で自動的に隠す</label>
+    <div class="seg" id="segAutoHide">
+      <button data-v="0">OFF</button><button data-v="3">3秒</button><button data-v="5" class="on">5秒</button><button data-v="10">10秒</button>
+    </div>
+    <span class="hint">重ね表示のとき、操作しないまま設定した時間が過ぎると、シャッターボタン以外がフェードで消えてプレビューだけになります。シャッターはそのまま押せて撮影・録画停止ができ、プレビューをタップするとボタン類が戻ります。設定・診断・ギャラリーを開いている間と、カメラ停止中は隠れません。通常表示では隠れません。</span></div>
 
   <h3>カメラ</h3>
   <div class="row"><label for="selDevice">使用カメラ</label>
@@ -535,7 +569,7 @@ var S = {
   zoom:1, zoomNative:false, zoomMin:1, zoomMax:4,
   torch:false, histo:false, level:false, wake:false, wakeLock:null,
   blackout:false, autoBlack:false, autoBlackTimer:null, canvasFhd:true,
-  overlay:false,
+  overlay:true, autoHideSec:5, uiHidden:false, autoHideTimer:null,
   gallery:[], viewerId:null, busy:false, simpleRetry:false,
   barcodeTimer:null, lastCode:"", histoTimer:null,
   recStarting:false, recW:0, recH:0, recRoute:"", lastRecInfo:"",
@@ -1126,6 +1160,8 @@ function stopCamera(){
   S.acquireGen++;
   S.starting=false;
   hideBlackout();
+  showUi();
+  clearTimeout(S.autoHideTimer); S.autoHideTimer=null;
   $("btnBlackout").hidden=true;
   if(S.recording) stopRecording();
   stopBarcode(); stopHisto();
@@ -2338,17 +2374,67 @@ function setFilter(v){
   if(S.mode==="video") prepareVideoTrack();
 }
 function cycle(arr,cur){ return arr[(arr.indexOf(cur)+1)%arr.length]; }
+
+/* 重ね表示の自動非表示：操作しないまま autoHideSec 秒過ぎると
+   シャッターボタン以外をフェードで隠す（CSS の .ui-hidden）。
+   プレビュー等をタップすると戻る。シャッター自体のタップでは
+   戻さない（隠れたまま撮影・録画停止できるのが目的のため）。
+   カメラ停止中・シート／ビューア表示中・黒画面中は隠さず、
+   条件が解けるまでタイマーを張り直す（許可ダイアログ待ちや
+   設定を開いたまま放置した場合も、閉じた後に効く）。 */
+function anySheetOpen(){
+  return !!document.querySelector(".sheet.open")||$("viewer").classList.contains("open");
+}
+function showUi(){
+  if(!S.uiHidden) return;
+  S.uiHidden=false;
+  document.querySelector(".app").classList.remove("ui-hidden");
+}
+function armAutoHide(){
+  clearTimeout(S.autoHideTimer); S.autoHideTimer=null;
+  if(!S.overlay||!S.autoHideSec) return;
+  S.autoHideTimer=setTimeout(function(){
+    S.autoHideTimer=null;
+    if(!S.overlay||!S.autoHideSec) return;
+    if(S.blackout||anySheetOpen()){ armAutoHide(); return; }
+    if(!S.track){
+      /* 起動待ち（許可ダイアログ等）の間だけ張り直す。停止中は張らない */
+      if(S.cameraWanted||S.starting) armAutoHide();
+      return;
+    }
+    S.uiHidden=true;
+    document.querySelector(".app").classList.add("ui-hidden");
+  },S.autoHideSec*1000);
+}
+function pokeUi(restore){
+  if(restore) showUi();
+  armAutoHide();
+}
+/* どの操作でもタイマーをリセットする。capture で拾うので、
+   各ボタンの処理が伝播を止めても漏れない */
+document.addEventListener("pointerdown",function(e){
+  pokeUi(!closestOf(e.target,"#btnShutter"));
+},true);
+document.addEventListener("pointermove",function(e){
+  if(e.buttons) armAutoHide();
+},true);
+document.addEventListener("wheel",function(){ pokeUi(true); },{capture:true,passive:true});
+document.addEventListener("keydown",function(){ pokeUi(true); },true);
+
 /* 重ね表示（iPhone風）⇔通常表示。見た目だけの切替で、カメラの
    取得・録画経路には触らない。プレビュー枠は layoutFrame が
    ステージの新しい大きさに合わせて取り直す。 */
 function setOverlay(on){
   S.overlay=!!on;
-  document.querySelector(".app").classList.toggle("overlay-on",S.overlay);
+  var app=document.querySelector(".app");
+  app.classList.toggle("overlay-on",S.overlay);
+  if(!S.overlay) showUi();
   $("btnOverlay").classList.toggle("on",S.overlay);
   $("btnOverlay").setAttribute("aria-pressed",S.overlay?"true":"false");
   segSet("segLayout",S.overlay?"overlay":"normal");
   layoutFrame();
   if(window.requestAnimationFrame) requestAnimationFrame(layoutFrame);
+  armAutoHide();
 }
 
 /* ---------------- wiring ---------------- */
@@ -2395,6 +2481,11 @@ $("zoomSlider").addEventListener("input",function(){ setZoom(parseFloat(this.val
 
 $("btnOverlay").addEventListener("click",function(){ setOverlay(!S.overlay); });
 segWire("segLayout",function(v){ setOverlay(v==="overlay"); });
+segWire("segAutoHide",function(v){
+  S.autoHideSec=parseInt(v,10)||0;
+  if(!S.autoHideSec) showUi();
+  armAutoHide();
+});
 segWire("segAspect",setAspect);
 segWire("segGrid",setGrid);
 segWire("segTimer",setTimer);
@@ -2633,7 +2724,12 @@ window.addEventListener("pagehide",function(){
     function(){ if(!hasWakeLock()) $("wakeHint").textContent="このブラウザはWakeLock非対応のため使えません。"; },
     function(){ if(!window.MediaRecorder) $("modeVideo").title="このブラウザは動画録画に対応していません"; },
     function(){ $("btnTorch").disabled=true; },
-    applyPreviewStyle, layoutFrame, updateDiag, renderGallery
+    applyPreviewStyle,
+    /* 既定は重ね表示。HTML側にも overlay-on を付けてあるので、
+       ここではボタン・設定セグメント・枠サイズ・自動非表示
+       タイマーを同期するだけ */
+    function(){ setOverlay(true); },
+    updateDiag, renderGallery
   ];
   var failures=[];
   steps.forEach(function(step){
