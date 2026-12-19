@@ -264,7 +264,7 @@ window.__bootWatchdog=setTimeout(function(){
           <button class="chip" id="btnRetrySimple">条件をゆるめて再試行</button>
         </div>
         <button class="start-btn" id="btnStart">カメラを起動</button>
-        <p style="font-size:12px">起動するとブラウザのカメラ許可ダイアログが出ます。<br>
+        <p style="font-size:12px">起動するとブラウザのカメラとマイクの許可ダイアログが出ます（マイクは設定でOFFにできます）。<br>
         うまくいかないときは右上の「診断」で対応状況を確認できます。</p>
       </div>
     </div>
@@ -378,8 +378,8 @@ window.__bootWatchdog=setTimeout(function(){
     </select>
     <span class="hint">写真は常にフルサイズのままです。「fps優先（自動）」は長辺3840で録画し、出来上がったファイル自体のフレームレート（プレビューではなく録画結果）で判定します。目標（設定fpsの85%）に届かなければ、次回の録画から長辺2880（縦持ち2160×2880目安）、それでも届かなければ長辺1920まで自動で下げて滑らかさを優先します。2秒未満の短い録画では判定しません。判定はカメラごとに、ページを開いている間保持されます（再読み込みすると長辺3840からやり直しになります）。ビットレート上限は24Mbps（フルサイズは32Mbps、ブラウザが対応する場合）。フィルター・デジタルズーム・比率・反転・スタンプ等を使っていない時は素通しで録画し、使っている時や端末がそのサイズを直接出せない時はキャンバス経由で録画します。</span></div>
   <div class="row"><label>マイク</label>
-    <button class="toggle" id="tglMic">OFF</button>
-    <span class="hint">ONにすると音声も録音します（マイク許可が必要）。切り替え時はカメラを再起動します。</span></div>
+    <button class="toggle on" id="tglMic">ON</button>
+    <span class="hint">初期状態はONで、音声も録音します（マイク許可が必要）。切り替え時はカメラを再起動します。</span></div>
   <div class="row"><label>録画開始後に自動で画面を黒くする</label>
     <button class="toggle" id="tglAutoBlack">OFF</button>
     <span class="hint">ONにすると録画開始から3秒後に画面が真っ黒になります（録画中は「画面を消す」ボタンでも手動で黒くできます）。どこかをタップすると画面が戻り、録画はそのまま続きます。真っ黒にしてもカメラと録画処理は動き続けるため、節約できるのは画面表示分の電池だけです。端末をロックしたりアプリを切り替えたりすると録画が止まる可能性があるため、ロックはしないでください。長く録る場合は「消灯防止」もONにしておくのがおすすめです。</span></div>
@@ -461,7 +461,7 @@ var S = {
   aspect:"full", grid:"none", timer:0, filter:"none",
   bright:100, contrast:100, saturate:100,
   mirror:false, mirrorAuto:true, flash:true, stamp:false, quality:1,
-  burstCount:5, burstInterval:300, mic:false,
+  burstCount:5, burstInterval:300, mic:true,
   zoom:1, zoomNative:false, zoomMin:1, zoomMax:4,
   torch:false, histo:false, level:false, wake:false, wakeLock:null,
   blackout:false, autoBlack:false, autoBlackTimer:null,
