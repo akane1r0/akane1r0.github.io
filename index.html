@@ -1240,13 +1240,16 @@ function parseMp4Fps(buf){
         if(size<head) break;
         var c=off+head, boxEnd=Math.min(end,off+size,len);
         if(type==="moov"||type==="mdia"||type==="minf"||type==="stbl"||
-           type==="mvex"||type==="edts"||type==="traf"){
+           type==="mvex"||type==="edts"||type==="moof"){
           walk(c,boxEnd,ctx);
         }else if(type==="trak"){
           var tr={id:null,handler:"",timescale:0,duration:0,samples:0,sttsDuration:0};
           tracks.push(tr);
           walk(c,boxEnd,{track:tr});
-        }else if(type==="moof"){
+        }else if(type==="traf"){
+          /* 集計はtraf単位。moof単位でまとめると、1つのmoofに映像と
+             音声のtrafが同居する録画（マイクON）で音声サンプルまで
+             映像フレームとして数えてしまい、fpsが大きく跳ね上がる */
           var frag={id:null,defaultDuration:0,samples:0,duration:0,hasDuration:false};
           walk(c,boxEnd,{frag:frag});
           if(frag.id!=null&&frag.samples>0){
@@ -1302,7 +1305,9 @@ function parseMp4Fps(buf){
       if(t.handler==="vide"&&!track) track=t;
     });
     if(!track) tracks.forEach(function(t){
-      if(!track||t.samples>track.samples) track=t;
+      /* handlerが読めない場合の予備選択でも音声トラックは選ばない
+         （音声はサンプル数が多く、最多サンプルで選ぶと誤って拾う） */
+      if(t.handler!=="soun"&&(!track||t.samples>track.samples)) track=t;
     });
     if(!track) return null;
     var fragAgg=track.id!=null?fragments[track.id]:null;
@@ -1434,6 +1439,10 @@ function beginRecording(route,cap){
     }
     var finish=function(fileInfo){
       var fileFps=fileInfo?fileInfo.fps:null;
+      /* 目標の1.5倍を超える値は計測ミス（音声サンプルの混入等）と
+         みなして判定にも表示にも使わない */
+      var fpsImplausible=fileFps!=null&&fileFps>S.recTargetFps*1.5;
+      if(fpsImplausible){ fileInfo=null; fileFps=null; }
       var note="", steppedDown=false;
       /* fps優先の判定は録画結果（ファイル自体のfps）で行う。
          プレビューfpsはエンコード側のフレーム落ちを反映しない。 */
@@ -1453,7 +1462,9 @@ function beginRecording(route,cap){
           note="ファイルのfpsが低いため、次回は長辺"+next+"で録画します";
         }
       }else if(S.recAutoCap){
-        note="ファイルのfpsを取得できないためサイズ判定はしていません";
+        note=fpsImplausible
+          ?"ファイルのfps計測値が異常なためサイズ判定はしていません"
+          :"ファイルのfpsを取得できないためサイズ判定はしていません";
       }
       var info=S.recRoute+
         (fileFps?"・ファイル約"+fileFps.toFixed(1)+"fps"
