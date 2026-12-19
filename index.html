@@ -308,7 +308,7 @@ window.__bootWatchdog=setTimeout(function(){
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
-    <span class="hint">起動時は最大（フルサイズ）です。ブラウザ／端末が返せる最大フォーマットになり、実際の値は上部と診断に表示されます。動作が重い場合はここで下げられます。</span></div>
+    <span class="hint">カメラ映像と写真の解像度です。起動時は最大（フルサイズ）で、実際の値は上部と診断に表示されます。動画だけは下の「動画サイズ」で別に上限がかかります。</span></div>
   <div class="row"><label for="selFps">フレームレート（希望値）</label>
     <select id="selFps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></div>
   <div class="row"><label>左右反転（鏡像）</label>
@@ -370,6 +370,12 @@ window.__bootWatchdog=setTimeout(function(){
   <div class="row"><label>調整リセット</label><button class="chip" id="btnResetAdj">リセット</button></div>
 
   <h3>動画</h3>
+  <div class="row"><label for="selVideoSize">動画サイズ</label>
+    <select id="selVideoSize">
+      <option value="3840" selected>長辺3840まで（おすすめ）</option>
+      <option value="full">フルサイズ（上限なし）</option>
+    </select>
+    <span class="hint">写真は常にフルサイズのままです。動画は長辺3840まで（縦持ちなら2880×3840目安）に抑え、ビットレートにも上限（長辺3840まで：24Mbps／フルサイズ：32Mbps、ブラウザが対応する場合）をかけます。フィルター・デジタルズーム・比率・反転・スタンプ等を使っていない時は、加工用キャンバスを通さず素通しで録画します（端末がそのサイズを直接出せない場合はキャンバスで縮小します）。</span></div>
   <div class="row"><label>マイク</label>
     <button class="toggle" id="tglMic">OFF</button>
     <span class="hint">ONにすると音声も録音します（マイク許可が必要）。切り替え時はカメラを再起動します。</span></div>
@@ -377,7 +383,7 @@ window.__bootWatchdog=setTimeout(function(){
     <button class="toggle" id="tglAutoBlack">OFF</button>
     <span class="hint">ONにすると録画開始から3秒後に画面が真っ黒になります（録画中は「画面を消す」ボタンでも手動で黒くできます）。どこかをタップすると画面が戻り、録画はそのまま続きます。真っ黒にしてもカメラと録画処理は動き続けるため、節約できるのは画面表示分の電池だけです。端末をロックしたりアプリを切り替えたりすると録画が止まる可能性があるため、ロックはしないでください。長く録る場合は「消灯防止」もONにしておくのがおすすめです。</span></div>
   <div class="row"><label>録画形式</label><span id="mimeInfo" style="font-size:13px;color:#c7c7cc">—</span>
-    <span class="hint">対応形式の中から MP4 を優先して自動選択します。フィルター・ズーム・比率・反転は録画にも反映されます。</span></div>
+    <span class="hint">対応形式の中から MP4 を優先して自動選択します。フィルター・デジタルズーム・比率・反転・スタンプを使っている時はキャンバス経由で録画に反映され、使っていない時は素通し録画になります（光学ズームは素通しでも反映されます）。</span></div>
 
   <h3>表示・その他</h3>
   <div class="row"><label>ライブヒストグラム</label><button class="toggle" id="tglHisto">OFF</button></div>
@@ -459,8 +465,12 @@ var S = {
   torch:false, histo:false, level:false, wake:false, wakeLock:null,
   blackout:false, autoBlack:false, autoBlackTimer:null,
   gallery:[], viewerId:null, busy:false, simpleRetry:false,
-  barcodeTimer:null, lastCode:"", histoTimer:null
+  barcodeTimer:null, lastCode:"", histoTimer:null,
+  recStarting:false, recW:0, recH:0, recRoute:"", lastRecInfo:"",
+  trackCapped:false, capFailed:false, capQueued:false, restoreQueued:false,
+  fullTrackSize:null, trackOp:null
 };
+S.trackOp=Promise.resolve();
 
 var FILTERS = {
   none:{label:"なし", css:""},
@@ -502,6 +512,33 @@ function filterCSS(){
 function processingActive(){
   return S.filter!=="none" || S.bright!==100 || S.contrast!==100 || S.saturate!==100 ||
          S.aspect!=="full" || S.mirror || S.stamp || (!S.zoomNative && S.zoom>1.01);
+}
+/* 動画だけの上限。写真（カメラ映像）はフルサイズのまま。
+   既定は長辺3840まで（縦持ち3024×4032なら2880×3840）、
+   設定でフルサイズに戻せる。 */
+function videoCap(){
+  var el=$("selVideoSize");
+  return el&&el.value==="full" ? 0 : 3840;
+}
+function targetFps(){
+  var v=parseInt($("selFps").value,10)||30;
+  return Math.max(24,Math.min(60,v));
+}
+function scaledSize(w,h,cap){
+  if(!cap||Math.max(w,h)<=cap) return {w:w,h:h};
+  var scale=cap/Math.max(w,h);
+  var tw=Math.round(w*scale), th=Math.round(h*scale);
+  tw-=tw%2; th-=th%2; /* 動画エンコーダ向けに偶数へ */
+  return {w:Math.max(2,tw),h:Math.max(2,th)};
+}
+function videoBitrate(w,h){
+  var capBps=videoCap()?24000000:32000000;
+  var bps=w*h*targetFps()*0.072;
+  return Math.round(Math.max(4000000,Math.min(capBps,bps)));
+}
+function trackSize(){
+  var st=S.track&&S.track.getSettings?S.track.getSettings():{};
+  return {w:st.width||video.videoWidth||0, h:st.height||video.videoHeight||0};
 }
 function applyPreviewStyle(){
   video.style.filter = filterCSS();
@@ -579,6 +616,7 @@ function updateStatus(){
     updateBlackoutTime();
     var sec=Math.floor((Date.now()-S.recStart)/1000);
     setStatus('<span class="rec-dot"></span><b>録画中 '+pad(Math.floor(sec/60))+":"+pad(sec%60)+"</b>"+
+      (S.recW?" ・ "+S.recW+"×"+S.recH:"")+
       (S.recorder&&S.recorder.state==="paused"?"（一時停止中）":""));
     return;
   }
@@ -628,6 +666,7 @@ function startCamera(){
     setupTrackCapabilities();
     enumerateCameras();
     updateStatus(); applyPreviewStyle(); layoutFrame();
+    if(S.mode==="video") prepareVideoTrack();
     if(S.track) S.track.addEventListener("ended",function(){
       hideBlackout();
       if(S.recording){ toast("カメラが終了したため録画を停止しました"); stopRecording(); }
@@ -642,6 +681,7 @@ function startCamera(){
 function stopTracksOnly(){
   if(S.stream){ S.stream.getTracks().forEach(function(t){ try{t.stop();}catch(e){} }); }
   S.stream=null; S.track=null;
+  S.trackCapped=false; S.capFailed=false; S.fullTrackSize=null;
 }
 function stopCamera(){
   hideBlackout();
@@ -722,10 +762,16 @@ function applyTrack(advanced){
   return S.track.applyConstraints({advanced:[advanced]}).then(function(){return true;}).catch(function(){return false;});
 }
 function setZoom(v){
+  /* 素通し録画中はデジタルズームを録画に反映できないため受け付けない
+     （光学ズームはトラック側で効くので録画中も可） */
+  if(S.recStarting||(S.recording&&S.recRoute==="素通し"&&!S.zoomNative)){
+    $("zoomSlider").value=S.zoom; return;
+  }
   v=Math.max(S.zoomMin,Math.min(S.zoomMax,v));
   S.zoom=v; $("zoomSlider").value=v;
   applyPreviewStyle();
   if(S.zoomNative) applyTrack({zoom:v});
+  else if(S.mode==="video"&&!S.recording) prepareVideoTrack();
 }
 function setTorch(on){
   applyTrack({torch:on}).then(function(ok){
@@ -734,6 +780,109 @@ function setTorch(on){
     syncToggle($("tglTorch"),S.torch);
     $("btnTorch").classList.toggle("on",S.torch);
   });
+}
+
+/* ---------- 動画用トラック解像度の切替 ----------
+   素通し録画でも長辺3840上限を守るため、加工なしの動画では
+   トラック自体を上限サイズへ切り替えて直接録画する。
+   端末がそのサイズを直接出せない（大きく下回る／比率が変わる）
+   場合はフルサイズに戻し、キャンバス縮小で正確に上限へ合わせる。
+   写真撮影前には必ずフルサイズへ戻す。操作は直列化する。 */
+function queueTrackOp(fn){
+  var run=function(){
+    try{ return Promise.resolve(fn()); }catch(e){ return Promise.resolve(false); }
+  };
+  S.trackOp=(S.trackOp||Promise.resolve()).then(run,run);
+  return S.trackOp;
+}
+function waitTrack(pred,timeout){
+  return new Promise(function(resolve){
+    var t0=Date.now();
+    (function check(){
+      var ok=false;
+      try{ ok=!!pred(); }catch(e){}
+      if(ok) resolve(true);
+      else if(Date.now()-t0>timeout) resolve(false);
+      else setTimeout(check,50);
+    })();
+  });
+}
+function waitVideoSync(){
+  return waitTrack(function(){
+    var s=trackSize();
+    return !s.w||!video.videoWidth||video.videoWidth===s.w;
+  },800);
+}
+function restoreTrackExtras(){
+  if(S.zoomNative) applyTrack({zoom:S.zoom});
+  if(S.torch) applyTrack({torch:true});
+}
+function restoreFullTrack(){
+  if(!S.trackCapped) return Promise.resolve(true);
+  if(!S.track){ S.trackCapped=false; return Promise.resolve(true); }
+  return S.track.applyConstraints(resConstraints()).then(function(){
+    return waitTrack(function(){
+      var s=trackSize();
+      if(!s.w||video.videoWidth!==s.w) return false;
+      if(S.fullTrackSize&&Math.max(s.w,s.h)<Math.max(S.fullTrackSize.w,S.fullTrackSize.h)-2) return false;
+      return true;
+    },900);
+  }).then(function(ok){
+    if(ok){ S.trackCapped=false; restoreTrackExtras(); updateStatus(); }
+    return ok;
+  }).catch(function(){ return false; });
+}
+function tryCapTrack(cap){
+  var size=trackSize();
+  if(!size.w||Math.max(size.w,size.h)<=cap) return Promise.resolve(true);
+  if(S.capFailed||!S.track||!S.track.applyConstraints) return Promise.resolve(false);
+  var target=scaledSize(size.w,size.h,cap);
+  S.fullTrackSize=size;
+  var constraints={
+    width:{ideal:target.w,max:target.w},
+    height:{ideal:target.h,max:target.h},
+    aspectRatio:{ideal:target.w/target.h},
+    frameRate:{ideal:targetFps()}
+  };
+  return S.track.applyConstraints(constraints).then(function(){
+    return waitTrack(function(){
+      var s=trackSize();
+      return s.w&&Math.max(s.w,s.h)<=cap;
+    },900);
+  }).then(function(){
+    var s=trackSize();
+    var aspectOk=s.w&&Math.abs(s.w/s.h-target.w/target.h)<0.02;
+    var sizeOk=s.w&&Math.max(s.w,s.h)>=cap*0.98;
+    if(aspectOk&&sizeOk){
+      S.trackCapped=true; restoreTrackExtras(); updateStatus();
+      return true;
+    }
+    /* 直接出せない端末では毎回試さず、キャンバス縮小に固定する */
+    S.trackCapped=true; S.capFailed=true;
+    return restoreFullTrack().then(function(){ return false; });
+  }).catch(function(){
+    S.capFailed=true;
+    return false;
+  });
+}
+function prepareVideoTrack(){
+  if(!S.stream||S.recording||S.recStarting||S.mode!=="video") return;
+  var cap=videoCap();
+  if(!cap){ restoreTrackIfCapped(); return; }
+  if(processingActive()||S.capFailed||S.capQueued) return;
+  var s=trackSize();
+  if(!s.w||Math.max(s.w,s.h)<=cap) return;
+  S.capQueued=true;
+  queueTrackOp(function(){ return tryCapTrack(cap); }).then(function(){
+    S.capQueued=false;
+  },function(){ S.capQueued=false; });
+}
+function restoreTrackIfCapped(){
+  if(!S.trackCapped||S.restoreQueued) return;
+  S.restoreQueued=true;
+  queueTrackOp(restoreFullTrack).then(function(){
+    S.restoreQueued=false;
+  },function(){ S.restoreQueued=false; });
 }
 
 /* ---------------- capture ---------------- */
@@ -746,25 +895,35 @@ function cropRect(vw,vh){
   }
   return {x:(vw-w)/2, y:(vh-h)/2, w:Math.round(w), h:Math.round(h)};
 }
-function drawToCanvas(canvas,maxW){
+/* maxLongEdge: 出力の長辺上限（0=上限なし。写真は0でフルサイズ）。
+   canvas.width/height への代入は同値でも全面リセットになるため、
+   サイズが変わる時だけ代入する（録画中の毎フレーム再確保を防ぐ）。 */
+function drawToCanvas(canvas,maxLongEdge,evenSize){
   var vw=video.videoWidth, vh=video.videoHeight;
   if(!vw||!vh) return false;
   var c=cropRect(vw,vh);
-  var scale=maxW&&c.w>maxW?maxW/c.w:1;
-  canvas.width=Math.round(c.w*scale); canvas.height=Math.round(c.h*scale);
-  var ctx=canvas.getContext("2d");
+  var longEdge=Math.max(c.w,c.h);
+  var scale=maxLongEdge&&longEdge>maxLongEdge?maxLongEdge/longEdge:1;
+  var tw=Math.round(c.w*scale), th=Math.round(c.h*scale);
+  if(evenSize){ tw-=tw%2; th-=th%2; }
+  tw=Math.max(2,tw); th=Math.max(2,th);
+  if(canvas.width!==tw) canvas.width=tw;
+  if(canvas.height!==th) canvas.height=th;
+  var ctx=canvas._ctx||(canvas._ctx=canvas.getContext("2d"));
+  ctx.imageSmoothingEnabled=true;
+  try{ ctx.imageSmoothingQuality="medium"; }catch(e){}
   ctx.save();
   try{ ctx.filter=filterCSS()||"none"; }catch(e){}
-  if(S.mirror){ ctx.translate(canvas.width,0); ctx.scale(-1,1); }
-  ctx.drawImage(video,c.x,c.y,c.w,c.h,0,0,canvas.width,canvas.height);
+  if(S.mirror){ ctx.translate(tw,0); ctx.scale(-1,1); }
+  ctx.drawImage(video,c.x,c.y,c.w,c.h,0,0,tw,th);
   ctx.restore();
   if(S.stamp){
-    var fs=Math.max(16,Math.round(canvas.width*0.032));
+    var fs=Math.max(16,Math.round(tw*0.032));
     ctx.font="600 "+fs+"px sans-serif";
     ctx.textAlign="right"; ctx.textBaseline="bottom";
     ctx.shadowColor="rgba(0,0,0,.75)"; ctx.shadowBlur=fs*0.25;
     ctx.fillStyle="#fff";
-    ctx.fillText(stampText(),canvas.width-fs*0.6,canvas.height-fs*0.5);
+    ctx.fillText(stampText(),tw-fs*0.6,th-fs*0.5);
   }
   return true;
 }
@@ -781,9 +940,20 @@ function addToGallery(blob,type,name,w,h){
   return item;
 }
 function capturePhoto(){
-  if(!S.track||S.busy) return Promise.resolve(false);
+  if(!S.track||S.busy||S.recording||S.recStarting) return Promise.resolve(false);
   S.busy=true;
   var done=function(ok){ S.busy=false; return ok; };
+  /* 写真は常にフルサイズ。動画用にトラックを上限サイズへ
+     切り替えていた場合は、撮影前に必ず戻す。 */
+  return queueTrackOp(function(){
+    return restoreFullTrack().then(waitVideoSync);
+  }).then(function(){
+    if(!S.track) return done(false);
+    if(S.trackCapped) toast("フルサイズに戻せなかったため、現在の解像度で撮影します");
+    return doCapturePhoto().then(done,function(){ return done(false); });
+  });
+}
+function doCapturePhoto(){
   /* high-res still via ImageCapture when no processing would change the result */
   if(!processingActive() && window.ImageCapture){
     try{
@@ -796,12 +966,12 @@ function capturePhoto(){
           img.onerror=function(){ addToGallery(blob,"photo",stampName("IMG","jpg"),0,0); };
           img.src=URL.createObjectURL(blob);
           toast("撮影しました");
-          return done(true);
-        }).catch(function(){ return captureCanvas().then(done); });
+          return true;
+        }).catch(function(){ return captureCanvas(); });
       }
     }catch(e){/* fall through */}
   }
-  return captureCanvas().then(done);
+  return captureCanvas();
 }
 function captureCanvas(){
   var canvas=document.createElement("canvas");
@@ -833,6 +1003,7 @@ function shoot(){
 }
 var burstRunning=false;
 function burst(n){
+  if(S.recording||S.recStarting){ toast("録画中は写真撮影できません"); return; }
   if(burstRunning||!S.track) return;
   burstRunning=true;
   var i=0;
@@ -856,33 +1027,91 @@ function pickMime(){
   return "";
 }
 function startRecording(){
-  if(!S.stream||S.recording) return;
+  if(!S.stream||S.recording||S.recStarting) return;
   if(!window.MediaRecorder){ toast("このブラウザは動画録画（MediaRecorder）に対応していません"); return; }
+  S.recStarting=true;
+  setControlsDisabled(true);
+  setStatus("録画準備中…");
+  var cap=videoCap(), processing=processingActive();
+  /* 加工なし：トラックを上限サイズへ切り替えて素通し録画を試みる。
+     加工あり／直接出せない端末：フルサイズ映像からキャンバスで
+     上限サイズへ縮小して録画する。フルサイズ設定時は上限なし。 */
+  var decide=function(){
+    if(processing){
+      return restoreFullTrack().then(waitVideoSync).then(function(){ return "canvas"; });
+    }
+    if(!cap){
+      return restoreFullTrack().then(waitVideoSync).then(function(){ return "direct"; });
+    }
+    var s=trackSize();
+    if(s.w&&Math.max(s.w,s.h)<=cap) return Promise.resolve("direct");
+    if(S.capFailed) return Promise.resolve("canvas");
+    return tryCapTrack(cap).then(function(ok){ return ok?"direct":"canvas"; });
+  };
+  queueTrackOp(decide).then(function(route){
+    S.recStarting=false;
+    if(!S.stream||S.mode!=="video"){
+      setControlsDisabled(false); updateStatus(); return;
+    }
+    beginRecording(route==="direct"?"direct":"canvas",cap);
+  },function(){
+    S.recStarting=false;
+    setControlsDisabled(false);
+    toast("録画を開始できませんでした");
+    updateStatus();
+  });
+}
+function beginRecording(route,cap){
   var mime=pickMime(); S.recMime=mime;
-  var recStream=null, drawStop=null;
-  /* draw through canvas so filter/zoom/aspect/mirror/stamp are baked in.
-     フルサイズのまま録画するため、ここでは縮小しない（上限なし）。 */
+  var recStream=null, drawStop=null, recW=0, recH=0;
   var canvas=document.createElement("canvas");
-  if(canvas.captureStream && drawToCanvas(canvas,0)){
-    recStream=canvas.captureStream(30);
+  if(route==="canvas"&&canvas.captureStream&&drawToCanvas(canvas,cap,true)){
+    recW=canvas.width; recH=canvas.height;
+    recStream=canvas.captureStream(targetFps());
     S.stream.getAudioTracks().forEach(function(t){ recStream.addTrack(t); });
-    var raf;
-    var draw=function(){ drawToCanvas(canvas,0); raf=requestAnimationFrame(draw); };
-    draw();
-    drawStop=function(){ cancelAnimationFrame(raf); };
+    /* 新しい映像フレームが来た時だけ描く（重複描画で処理を重くしない）。
+       黒画面中など currentTime が止まって見える場合に備え、
+       0.5秒描いていなければ強制的に描く。 */
+    var stopped=false, rafId=null, lastTime=video.currentTime, lastDrawAt=0;
+    var draw=function(now){
+      if(stopped) return;
+      rafId=requestAnimationFrame(draw);
+      if(S.recorder&&S.recorder.state==="paused") return;
+      var stale=now&&lastDrawAt&&now-lastDrawAt>500;
+      if(video.currentTime===lastTime&&!stale) return;
+      if(!stale&&now&&lastDrawAt&&now-lastDrawAt<1000/targetFps()-4) return;
+      lastTime=video.currentTime;
+      lastDrawAt=now||0;
+      drawToCanvas(canvas,cap,true);
+    };
+    rafId=requestAnimationFrame(draw);
+    drawStop=function(){ stopped=true; if(rafId) cancelAnimationFrame(rafId); };
   }else{
+    /* 素通し：加工用キャンバスを通さずカメラ映像を直接録画する */
+    route="direct";
     recStream=S.stream;
+    var s=trackSize();
+    recW=s.w||video.videoWidth||1920;
+    recH=s.h||video.videoHeight||1080;
   }
-  /* 解像度に見合うビットレート（4K級でも潰れないよう画素数から算出） */
-  var recW=(recStream!==S.stream&&canvas.width)?canvas.width:(video.videoWidth||1920);
-  var recH=(recStream!==S.stream&&canvas.height)?canvas.height:(video.videoHeight||1080);
-  var bitrate=Math.round(Math.max(12000000,Math.min(50000000,recW*recH*30*0.15)));
-  var opts=mime?{mimeType:mime,videoBitsPerSecond:bitrate}:undefined;
+  var bitrate=videoBitrate(recW,recH);
+  var opts={videoBitsPerSecond:bitrate};
+  if(mime) opts.mimeType=mime;
+  if(S.mic) opts.audioBitsPerSecond=128000;
   try{ S.recorder=new MediaRecorder(recStream,opts); }
   catch(e){
-    try{ S.recorder=new MediaRecorder(recStream); }
-    catch(e2){ toast("録画を開始できませんでした"); if(drawStop)drawStop(); return; }
+    try{ S.recorder=new MediaRecorder(recStream,mime?{mimeType:mime}:undefined); }
+    catch(e2){
+      toast("録画を開始できませんでした");
+      if(drawStop) drawStop();
+      setControlsDisabled(false); updateStatus();
+      return;
+    }
   }
+  S.recW=recW; S.recH=recH;
+  S.recRoute=route==="direct"?"素通し":"キャンバス";
+  S.lastRecInfo=recW+"×"+recH+"・"+S.recRoute+"・ビットレート上限"+Math.round(bitrate/1000000)+"Mbps";
+  updateDiag();
   S.recChunks=[];
   S.recorder.ondataavailable=function(e){ if(e.data&&e.data.size) S.recChunks.push(e.data); };
   S.recorder.onerror=function(){
@@ -896,13 +1125,13 @@ function startRecording(){
     var type=S.recorder.mimeType||mime||"video/mp4";
     var ext=type.indexOf("webm")>=0?"webm":"mp4";
     var blob=new Blob(S.recChunks,{type:type});
-    if(blob.size) addToGallery(blob,"video",stampName("VID",ext),canvas.width||video.videoWidth,canvas.height||video.videoHeight);
+    if(blob.size) addToGallery(blob,"video",stampName("VID",ext),recW,recH);
     S.recording=false; S.recorder=null;
     clearInterval(S.recTimer);
     $("btnShutter").classList.remove("recording");
     setControlsDisabled(false);
     updateStatus();
-    toast("録画を保存しました（ギャラリー）");
+    toast("録画を保存しました（"+recW+"×"+recH+"・ギャラリー）");
   };
   S.recorder.start(500);
   S.recording=true; S.recStart=Date.now();
@@ -912,14 +1141,15 @@ function startRecording(){
   updateStatus();
   S.recTimer=setInterval(updateStatus,500);
   scheduleAutoBlackout();
-  toast("録画開始"+(S.mic?"（音声あり）":"（音声なし）")+
+  toast("録画開始 "+recW+"×"+recH+"（"+S.recRoute+"・"+(S.mic?"音声あり":"音声なし")+"）"+
+    (cap&&Math.max(recW,recH)>cap?" ※このブラウザではサイズ上限を適用できませんでした":"")+
     (S.autoBlack?"。3秒後に画面が黒くなります（タップで復旧）":""));
 }
 function stopRecording(){
   if(S.recorder&&S.recorder.state!=="inactive"){ try{S.recorder.stop();}catch(e){} }
 }
 function setControlsDisabled(dis){
-  ["btnFlip","chipAspect","chipFilter","modePhoto","modeCode","selDevice","selRes","selFps","tglMic"].forEach(function(id){
+  ["btnFlip","chipAspect","chipFilter","modePhoto","modeCode","selDevice","selRes","selFps","tglMic","selVideoSize","btnBurst"].forEach(function(id){
     var el=$(id); if(el) el.disabled=dis;
   });
   /* pause button appears in quick row while recording if supported */
@@ -1226,6 +1456,9 @@ function updateDiagInner(camCount){
     ? '<span class="ok">「写真に保存」（共有シート）</span>'
     : '<span class="ng">共有不可</span>（写真は長押し保存、動画は'+(isTouchDevice()?"Safariで開いて保存":"「ファイルへ保存」")+'）')+"<br>";
   if(typeof camCount==="number") html+="検出カメラ数："+camCount+"<br>";
+  html+="動画サイズ設定："+(videoCap()?"長辺3840まで":"フルサイズ（上限なし）")+
+    "（ビットレート上限"+(videoCap()?24:32)+"Mbps）<br>";
+  if(S.lastRecInfo) html+="前回／現在の録画："+escapeHtml(S.lastRecInfo)+"<br>";
   html+="<br><b>現在のカメラ</b><br>";
   if(S.track){
     html+="ズーム："+(c.zoom?yn(true)+"（"+c.zoom.min+"〜"+c.zoom.max+"）":'<span class="ng">ネイティブ非対応</span>（デジタルズームで代用）')+"<br>";
@@ -1263,8 +1496,11 @@ function openSheet(id){
   ["settingsSheet","diagSheet","gallerySheet"].forEach(function(s){ $(s).classList.toggle("open",s===id&&!$(s).classList.contains("open")); });
 }
 function setMode(m){
-  if(S.recording) return;
+  if(S.recording||S.recStarting) return;
   S.mode=m;
+  /* 動画では上限サイズへ先回りして切り替え、写真ではフルサイズへ戻す */
+  if(m==="video") prepareVideoTrack();
+  else if(m==="photo") restoreTrackIfCapped();
   $("modePhoto").classList.toggle("on",m==="photo");
   $("modeVideo").classList.toggle("on",m==="video");
   $("modeCode").classList.toggle("on",m==="code");
@@ -1274,9 +1510,11 @@ function setMode(m){
   if(m==="code") startBarcode(); else { stopBarcode(); $("barcodeResult").classList.remove("show"); S.lastCode=""; }
 }
 function setAspect(v){
+  if(S.recording||S.recStarting){ segSet("segAspect",S.aspect); return; }
   S.aspect=v; segSet("segAspect",v);
   $("aspectVal").textContent=v==="full"?"フル":v;
   layoutFrame();
+  if(S.mode==="video") prepareVideoTrack();
 }
 function setGrid(v){
   S.grid=v; segSet("segGrid",v);
@@ -1292,9 +1530,11 @@ function setTimer(v){
   $("timerVal").textContent=S.timer?S.timer+"秒":"OFF";
 }
 function setFilter(v){
+  if(S.recording||S.recStarting){ segSet("segFilter",S.filter); return; }
   S.filter=v; segSet("segFilter",v);
   $("filterVal").textContent=FILTERS[v].label;
   applyPreviewStyle();
+  if(S.mode==="video") prepareVideoTrack();
 }
 function cycle(arr,cur){ return arr[(arr.indexOf(cur)+1)%arr.length]; }
 
@@ -1303,18 +1543,24 @@ $("btnStart").addEventListener("click",startCamera);
 $("btnRetrySimple").addEventListener("click",function(){ S.simpleRetry=true; S.deviceId=""; $("selDevice").value=""; startCamera(); });
 $("btnStop").addEventListener("click",function(){ stopCamera(); openSheet(""); });
 $("btnFlip").addEventListener("click",function(){
-  if(S.recording) return;
+  if(S.recording||S.recStarting) return;
   S.facing = S.facing==="environment"?"user":"environment";
   S.deviceId=""; $("selDevice").value="";
   $("flipLabel").textContent=S.facing==="user"?"前面":"背面";
   if(S.stream) startCamera();
 });
 $("selDevice").addEventListener("change",function(){
+  if(S.recording||S.recStarting) return;
   S.deviceId=this.value;
   if(S.stream) startCamera();
 });
-$("selRes").addEventListener("change",function(){ if(S.stream&&!S.recording) startCamera(); });
-$("selFps").addEventListener("change",function(){ if(S.stream&&!S.recording) startCamera(); });
+$("selRes").addEventListener("change",function(){ if(S.stream&&!S.recording&&!S.recStarting) startCamera(); });
+$("selFps").addEventListener("change",function(){ if(S.stream&&!S.recording&&!S.recStarting) startCamera(); });
+$("selVideoSize").addEventListener("change",function(){
+  updateDiag();
+  if(S.mode==="video") prepareVideoTrack();
+  else restoreTrackIfCapped();
+});
 
 $("chipAspect").addEventListener("click",function(){ setAspect(cycle(ASPECTS,S.aspect)); });
 $("chipTimer").addEventListener("click",function(){ setTimer(cycle(TIMERS,S.timer)); });
@@ -1335,12 +1581,18 @@ $("btnBurst").addEventListener("click",function(){ openSheet(""); countdownThen(
 $("selQuality").addEventListener("change",function(){ S.quality=parseFloat(this.value); });
 
 $("tglMirror").addEventListener("click",function(){
+  if(S.recording||S.recStarting) return;
   S.mirror=!S.mirror; S.mirrorAuto=false; syncToggle(this,S.mirror); applyPreviewStyle();
+  if(S.mode==="video") prepareVideoTrack();
 });
 $("tglFlash").addEventListener("click",function(){ S.flash=!S.flash; syncToggle(this,S.flash); });
-$("tglStamp").addEventListener("click",function(){ S.stamp=!S.stamp; syncToggle(this,S.stamp); });
+$("tglStamp").addEventListener("click",function(){
+  if(S.recording||S.recStarting) return;
+  S.stamp=!S.stamp; syncToggle(this,S.stamp);
+  if(S.mode==="video") prepareVideoTrack();
+});
 $("tglMic").addEventListener("click",function(){
-  if(S.recording) return;
+  if(S.recording||S.recStarting) return;
   S.mic=!S.mic; syncToggle(this,S.mic);
   if(S.stream) startCamera();
 });
@@ -1369,12 +1621,15 @@ $("selWb").addEventListener("change",function(){ applyTrack({whiteBalanceMode:th
 [["rngBright","bright","brightVal"],["rngContrast","contrast","contrastVal"],["rngSaturate","saturate","saturateVal"]]
 .forEach(function(cfg){
   $(cfg[0]).addEventListener("input",function(){
+    if(S.recording||S.recStarting){ this.value=S[cfg[1]]; return; }
     S[cfg[1]]=parseInt(this.value,10);
     $(cfg[2]).textContent=this.value+"%";
     applyPreviewStyle();
+    if(S.mode==="video") prepareVideoTrack();
   });
 });
 $("btnResetAdj").addEventListener("click",function(){
+  if(S.recording||S.recStarting) return;
   S.bright=S.contrast=S.saturate=100;
   ["rngBright","rngContrast","rngSaturate"].forEach(function(id){ $(id).value=100; });
   $("brightVal").textContent=$("contrastVal").textContent=$("saturateVal").textContent="100%";
