@@ -283,7 +283,8 @@ window.__bootWatchdog=setTimeout(function(){
   /* auto-hide (overlay mode only): after the idle time set in 設定,
      everything except the shutter fades out so only the preview and
      the shutter remain. Tapping the preview brings the controls back
-     (see armAutoHide/showUi). Hidden controls must not catch taps, so
+     (see armAutoHide/showUi; by default that tap does not also focus).
+     Hidden controls must not catch taps, so
      pointer-events go off with the fade; visibility keeps them out of
      the tab order once fully faded. The shutter is never hidden. */
   .app.overlay-on .topbar,.app.overlay-on .quick,.app.overlay-on .modes,
@@ -395,7 +396,12 @@ window.__bootWatchdog=setTimeout(function(){
     <div class="seg" id="segAutoHide">
       <button data-v="0">OFF</button><button data-v="3">3秒</button><button data-v="5" class="on">5秒</button><button data-v="10">10秒</button>
     </div>
-    <span class="hint">重ね表示のとき、操作しないまま設定した時間が過ぎると、シャッターボタン以外がフェードで消えてプレビューだけになります。シャッターはそのまま押せて撮影・録画停止ができ、プレビューをタップするとボタン類が戻ります。設定・診断・ギャラリーを開いている間と、カメラ停止中は隠れません。通常表示では隠れません。</span></div>
+    <span class="hint">重ね表示のとき、操作しないまま設定した時間が過ぎると、シャッターボタン以外がフェードで消えてプレビューだけになります。シャッターはそのまま押せて撮影・録画停止ができ、プレビューをタップするとボタン類が戻ります（そのタップでフォーカスも動かすかどうかは下の設定で選べます）。設定・診断・ギャラリーを開いている間と、カメラ停止中は隠れません。通常表示では隠れません。</span></div>
+  <div class="row"><label>隠れている時のプレビュータップ</label>
+    <div class="seg" id="segRestoreTap">
+      <button data-v="ui" class="on">UI表示のみ</button><button data-v="both">UI表示＋フォーカス</button>
+    </div>
+    <span class="hint">ボタン類が隠れている時にプレビューをタップした時の動きです。「UI表示のみ」（初期状態）は1回目のタップではボタン類が戻るだけでフォーカスは動かず、もう1回タップするとその場所にフォーカスが合います。「UI表示＋フォーカス」は1回で両方行います。シャッターはどちらの設定でも、隠れたまま押して撮影・録画停止ができます。</span></div>
 
   <h3>カメラ</h3>
   <div class="row"><label for="selDevice">使用カメラ</label>
@@ -569,7 +575,7 @@ var S = {
   zoom:1, zoomNative:false, zoomMin:1, zoomMax:4,
   torch:false, histo:false, level:false, wake:false, wakeLock:null,
   blackout:false, autoBlack:false, autoBlackTimer:null, canvasFhd:true,
-  overlay:true, autoHideSec:5, uiHidden:false, autoHideTimer:null,
+  overlay:true, autoHideSec:5, uiHidden:false, autoHideTimer:null, restoreTap:"ui",
   gallery:[], viewerId:null, busy:false, simpleRetry:false,
   barcodeTimer:null, lastCode:"", histoTimer:null,
   recStarting:false, recW:0, recH:0, recRoute:"", lastRecInfo:"",
@@ -2379,6 +2385,10 @@ function cycle(arr,cur){ return arr[(arr.indexOf(cur)+1)%arr.length]; }
    シャッターボタン以外をフェードで隠す（CSS の .ui-hidden）。
    プレビュー等をタップすると戻る。シャッター自体のタップでは
    戻さない（隠れたまま撮影・録画停止できるのが目的のため）。
+   隠れている時のプレビュータップは設定 restoreTap で選べる：
+   "ui"（既定）は1回目でUI表示のみ（フォーカスは動かさず、
+   もう1回タップでタップフォーカス）、"both" は1回でUI表示と
+   タップフォーカスを同時に行う。
    カメラ停止中・シート／ビューア表示中・黒画面中は隠さず、
    条件が解けるまでタイマーを張り直す（許可ダイアログ待ちや
    設定を開いたまま放置した場合も、閉じた後に効く）。 */
@@ -2410,11 +2420,28 @@ function pokeUi(restore){
   if(restore) showUi();
   armAutoHide();
 }
+/* "ui" 設定で隠れている間にプレビューを押した指の pointerId。
+   この指を離した時のタップフォーカスだけを止める（UI表示は
+   pointerdown の時点で済んでいるので、離す頃には uiHidden では
+   判別できない）。プレビュー外（レターボックスの黒帯等）や
+   起動画面・コード結果へのタップは対象外で、その場合は次の
+   プレビュータップから普通にフォーカスが効く。 */
+var hiddenTapPointerId=null;
 /* どの操作でもタイマーをリセットする。capture で拾うので、
    各ボタンの処理が伝播を止めても漏れない */
 document.addEventListener("pointerdown",function(e){
+  if(S.uiHidden&&S.restoreTap==="ui"&&closestOf(e.target,"#frame")&&
+     !closestOf(e.target,".start-overlay,.barcode-result"))
+    hiddenTapPointerId=e.pointerId;
   pokeUi(!closestOf(e.target,"#btnShutter"));
 },true);
+/* フレーム外で指を離すと frame の pointerup が来ないことがあるため、
+   残った印はここで消す（bubble なので frame 側の処理の後に走る） */
+["pointerup","pointercancel"].forEach(function(ev){
+  document.addEventListener(ev,function(e){
+    if(e.pointerId===hiddenTapPointerId) hiddenTapPointerId=null;
+  });
+});
 document.addEventListener("pointermove",function(e){
   if(e.buttons) armAutoHide();
 },true);
@@ -2486,6 +2513,7 @@ segWire("segAutoHide",function(v){
   if(!S.autoHideSec) showUi();
   armAutoHide();
 });
+segWire("segRestoreTap",function(v){ S.restoreTap=v; });
 segWire("segAspect",setAspect);
 segWire("segGrid",setGrid);
 segWire("segTimer",setTimer);
@@ -2639,6 +2667,10 @@ frame.addEventListener("pointerdown",function(e){
     var pts=Array.from(pointers.values());
     pinchStart=Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y);
     zoomStart=S.zoom;
+    /* 隠れている状態から始まったピンチでは、離した時に
+       タップフォーカスが誤発火しないようタップ判定を捨てる
+       （ピンチズーム自体はそのまま効く） */
+    if(hiddenTapPointerId!==null) downPos=null;
   }else{ downAt=Date.now(); downPos={x:e.clientX,y:e.clientY}; }
 });
 frame.addEventListener("pointermove",function(e){
@@ -2652,9 +2684,13 @@ frame.addEventListener("pointermove",function(e){
 });
 function pointerEnd(e){
   var wasSingle=pointers.size===1;
+  /* 隠れている時の1回目のタップ（restoreTap:"ui"）はUI表示のみで、
+     このタップではフォーカスを動かさない。次のタップから効く */
+  var suppressFocus=e.pointerId===hiddenTapPointerId;
+  if(suppressFocus) hiddenTapPointerId=null;
   pointers.delete(e.pointerId);
   if(pointers.size<2) pinchStart=0;
-  if(wasSingle&&downPos&&Date.now()-downAt<350&&S.track&&!closestOf(e.target,".start-overlay,.barcode-result")){
+  if(!suppressFocus&&wasSingle&&downPos&&Date.now()-downAt<350&&S.track&&!closestOf(e.target,".start-overlay,.barcode-result")){
     var rect=frame.getBoundingClientRect();
     var x=e.clientX-rect.left, y=e.clientY-rect.top;
     if(Math.hypot(e.clientX-downPos.x,e.clientY-downPos.y)<12){
